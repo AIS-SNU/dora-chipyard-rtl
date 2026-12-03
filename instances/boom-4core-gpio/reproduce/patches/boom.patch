@@ -1,0 +1,204 @@
+diff --git a/src/main/scala/v3/common/parameters.scala b/src/main/scala/v3/common/parameters.scala
+index 2f5e1268..26376f33 100644
+--- a/src/main/scala/v3/common/parameters.scala
++++ b/src/main/scala/v3/common/parameters.scala
+@@ -77,7 +77,7 @@ case class BoomCoreParams(
+   misaWritable: Boolean = false,
+   mtvecInit: Option[BigInt] = Some(BigInt(0)),
+   mtvecWritable: Boolean = true,
+-  haveCFlush: Boolean = false,
++  haveCFlush: Boolean = true, // !FIXME: Custom
+   mulDiv: Option[freechips.rocketchip.rocket.MulDivParams] = Some(MulDivParams(divEarlyOut=true)),
+   nBreakpoints: Int = 0, // TODO Fix with better frontend breakpoint unit
+   nL2TLBEntries: Int = 512,
+diff --git a/src/main/scala/v3/common/tile.scala b/src/main/scala/v3/common/tile.scala
+index 1ec7bc5d..d57510ed 100644
+--- a/src/main/scala/v3/common/tile.scala
++++ b/src/main/scala/v3/common/tile.scala
+@@ -161,7 +161,7 @@ class BoomTileModuleImp(outer: BoomTile) extends BaseTileModuleImp(outer){
+ 
+   val hellaCachePorts  = ListBuffer[HellaCacheIO]()
+ 
+-  outer.reportWFI(None) // TODO: actually report this?
++  outer.reportWFI(Some(core.io.wfi))
+ 
+   outer.decodeCoreInterrupts(core.io.interrupts) // Decode the interrupt vector
+ 
+diff --git a/src/main/scala/v3/exu/core.scala b/src/main/scala/v3/exu/core.scala
+index 751d1cc7..2af0600c 100644
+--- a/src/main/scala/v3/exu/core.scala
++++ b/src/main/scala/v3/exu/core.scala
+@@ -61,6 +61,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
+     val ptw_tlb = new freechips.rocketchip.rocket.TLBPTWIO()
+     val trace = Output(new TraceBundle)
+     val fcsr_rm = UInt(freechips.rocketchip.tile.FPConstants.RM_SZ.W)
++    val wfi = Output(Bool())
+   })
+ 
+   io.ptw_tlb := DontCare
+@@ -1058,6 +1059,7 @@ class BoomCore()(implicit p: Parameters) extends BoomModule
+ 
+   exe_units.withFilter(_.hasFcsr).map(_.io.fcsr_rm := csr.io.fcsr_rm)
+   io.fcsr_rm := csr.io.fcsr_rm
++  io.wfi := csr.io.status.wfi
+ 
+   if (usingFPU) {
+     fp_pipeline.io.fcsr_rm := csr.io.fcsr_rm
+diff --git a/src/main/scala/v3/ifu/bpd/faubtb.scala b/src/main/scala/v3/ifu/bpd/faubtb.scala
+index 85f31484..aa19aad4 100644
+--- a/src/main/scala/v3/ifu/bpd/faubtb.scala
++++ b/src/main/scala/v3/ifu/bpd/faubtb.scala
+@@ -40,6 +40,7 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
+   }
+ 
+   class MicroBTBMeta extends Bundle {
++    val valid = Bool()
+     val is_br = Bool()
+     val tag   = UInt(tagSz.W)
+     val ctr   = UInt(2.W)
+@@ -55,7 +56,7 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
+ 
+ 
+   val meta     = RegInit((0.U).asTypeOf(Vec(nWays, Vec(bankWidth, new MicroBTBMeta))))
+-  val btb      = Reg(Vec(nWays, Vec(bankWidth, new MicroBTBEntry)))
++  val btb      = RegInit((0.U).asTypeOf(Vec(nWays, Vec(bankWidth, new MicroBTBEntry))))
+ 
+   val mems = Nil
+ 
+@@ -69,7 +70,7 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
+ 
+   val s1_hit_ohs = VecInit((0 until bankWidth) map { i =>
+     VecInit((0 until nWays) map { w =>
+-      meta(w)(i).tag === s1_req_tag(tagSz-1,0)
++      meta(w)(i).valid && meta(w)(i).tag === s1_req_tag(tagSz-1,0)
+     })
+   })
+   val s1_hits     = s1_hit_ohs.map { oh => oh.reduce(_||_) }
+@@ -145,8 +146,8 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
+         Mux(was_taken, 3.U, 0.U),
+         bimWrite(meta(s1_update_write_way)(w).ctr, was_taken)
+       )
++      meta(s1_update_write_way)(w).valid := true.B
+     }
+   }
+ 
+ }
+-
+diff --git a/src/main/scala/v3/ifu/bpd/ras.scala b/src/main/scala/v3/ifu/bpd/ras.scala
+index 90608eb9..50f4317b 100644
+--- a/src/main/scala/v3/ifu/bpd/ras.scala
++++ b/src/main/scala/v3/ifu/bpd/ras.scala
+@@ -27,19 +27,32 @@ class BoomRAS(implicit p: Parameters) extends BoomModule()(p)
+   val io = IO(new Bundle {
+     val read_idx   = Input(UInt(log2Ceil(nRasEntries).W))
+     val read_addr  = Output(UInt(vaddrBitsExtended.W))
++    val read_valid = Output(Bool())
+ 
+     val write_valid = Input(Bool())
+     val write_idx   = Input(UInt(log2Ceil(nRasEntries).W))
+     val write_addr  = Input(UInt(vaddrBitsExtended.W))
+   })
+-  val ras = Reg(Vec(nRasEntries, UInt(vaddrBitsExtended.W)))
++  // Initialize storage and add a per-entry valid bit so a never-written
++  // (uninitialized) RAS entry is never used as a garbage return-target
++  // prediction. On reset all entries are invalid; an entry becomes valid the
++  // first time it is written (by a call push or a RAS repair).
++  val ras       = RegInit(VecInit(Seq.fill(nRasEntries)(0.U(vaddrBitsExtended.W))))
++  val ras_valid = RegInit(VecInit(Seq.fill(nRasEntries)(false.B)))
+ 
+-  io.read_addr := Mux(RegNext(io.write_valid && io.write_idx === io.read_idx),
++  val read_write_bypass = RegNext(io.write_valid && io.write_idx === io.read_idx)
++
++  io.read_addr := Mux(read_write_bypass,
+     RegNext(io.write_addr),
+     RegNext(ras(io.read_idx)))
+ 
++  io.read_valid := Mux(read_write_bypass,
++    true.B,
++    RegNext(ras_valid(io.read_idx)))
++
+   when (io.write_valid) {
+-    ras(io.write_idx) := io.write_addr
++    ras(io.write_idx)       := io.write_addr
++    ras_valid(io.write_idx) := true.B
+   }
+ 
+ 
+diff --git a/src/main/scala/v3/ifu/frontend.scala b/src/main/scala/v3/ifu/frontend.scala
+index 267940aa..29d0f210 100644
+--- a/src/main/scala/v3/ifu/frontend.scala
++++ b/src/main/scala/v3/ifu/frontend.scala
+@@ -783,7 +783,9 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
+ 
+   val f3_predicted_target = Mux(f3_redirects.reduce(_||_),
+     Mux(f3_fetch_bundle.cfi_is_ret && useBPD.B && useRAS.B,
+-      ras.io.read_addr,
++      // Only trust the RAS top if it has actually been written; otherwise fall
++      // through sequentially rather than fetch a garbage (uninitialized) target.
++      Mux(ras.io.read_valid, ras.io.read_addr, nextFetch(f3_fetch_bundle.pc)),
+       f3_targs(PriorityEncoder(f3_redirects))
+     ),
+     nextFetch(f3_fetch_bundle.pc)
+diff --git a/src/main/scala/v3/lsu/dcache.scala b/src/main/scala/v3/lsu/dcache.scala
+index 2fc7bd7a..a3bacbe6 100644
+--- a/src/main/scala/v3/lsu/dcache.scala
++++ b/src/main/scala/v3/lsu/dcache.scala
+@@ -63,7 +63,7 @@ class BoomWritebackUnit(implicit edge: TLEdgeOut, p: Parameters) extends L1Hella
+   val r_address = Cat(req.tag, req.idx) << blockOffBits
+   val id = cfg.nMSHRs
+   val probeResponse = edge.ProbeAck(
+-                          fromSource = id.U,
++                          fromSource = req.source,
+                           toAddress = r_address,
+                           lgSize = lgCacheBlockBytes.U,
+                           reportPermissions = req.param,
+@@ -775,8 +775,8 @@ class BoomNonBlockingDCacheModule(outer: BoomNonBlockingDCache) extends LazyModu
+   tl_out.a <> mshrs.io.mem_acquire
+ 
+   // probes and releases
+-  prober.io.req.valid   := tl_out.b.valid && !lrsc_valid
+-  tl_out.b.ready        := prober.io.req.ready && !lrsc_valid
++  prober.io.req.valid   := tl_out.b.valid && !lrsc_valid && !wb.io.idx.valid // block probes if wb unit is busy
++  tl_out.b.ready        := prober.io.req.ready && !lrsc_valid && !wb.io.idx.valid
+   prober.io.req.bits    := tl_out.b.bits
+   prober.io.way_en      := s2_tag_match_way(0)
+   prober.io.block_state := s2_hit_state(0)
+diff --git a/src/main/scala/v3/lsu/mshrs.scala b/src/main/scala/v3/lsu/mshrs.scala
+index b3d170cb..f3fe7a9d 100644
+--- a/src/main/scala/v3/lsu/mshrs.scala
++++ b/src/main/scala/v3/lsu/mshrs.scala
+@@ -103,7 +103,7 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
+   // s_meta_write_req  : Write the metadata for new cache lne
+   // s_meta_write_resp :
+ 
+-  val s_invalid :: s_refill_req :: s_refill_resp :: s_drain_rpq_loads :: s_meta_read :: s_meta_resp_1 :: s_meta_resp_2 :: s_meta_clear :: s_wb_meta_read :: s_wb_req :: s_wb_resp :: s_commit_line :: s_drain_rpq :: s_meta_write_req :: s_mem_finish_1 :: s_mem_finish_2 :: s_prefetched :: s_prefetch :: Nil = Enum(18)
++  val s_invalid :: s_refill_req :: s_refill_resp :: s_drain_rpq_loads :: s_meta_read :: s_meta_resp_1 :: s_meta_resp_2 :: s_early_grantack :: s_meta_clear :: s_wb_meta_read :: s_wb_req :: s_wb_resp :: s_commit_line :: s_drain_rpq :: s_meta_write_req :: s_mem_finish_1 :: s_mem_finish_2 :: s_prefetched :: s_prefetch :: Nil = Enum(19)
+   val state = RegInit(s_invalid)
+ 
+   val req     = Reg(new BoomDCacheReqInternal)
+@@ -304,7 +304,16 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
+   } .elsewhen (state === s_meta_resp_2) {
+     val needs_wb = io.meta_resp.bits.coh.onCacheControl(M_FLUSH)._1
+     state := Mux(!io.meta_resp.valid, s_meta_read, // Prober could have nack'd this read
+-             Mux(needs_wb, s_meta_clear, s_commit_line))
++             Mux(needs_wb, s_early_grantack, s_commit_line))
++  } .elsewhen (state === s_early_grantack) {
++      // if we are going to wb states, need to GrantAck first to avoid deadlock with LLC
++      // delay GrantAck till last moment to avoid RaW condition for probe metadata read
++      io.mem_finish.valid := grantack.valid
++      io.mem_finish.bits  := grantack.bits
++      when (io.mem_finish.fire || !grantack.valid) {
++        grantack.valid := false.B
++        state := s_meta_clear
++      }
+   } .elsewhen (state === s_meta_clear) {
+     io.meta_write.valid         := true.B
+     io.meta_write.bits.idx      := req_idx
+@@ -371,6 +380,7 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
+       finish_to_prefetch := false.B
+     }
+   } .elsewhen (state === s_mem_finish_1) {
++    // if we sent early GrantAck, valid will be false and we just move on
+     io.mem_finish.valid := grantack.valid
+     io.mem_finish.bits  := grantack.bits
+     when (io.mem_finish.fire || !grantack.valid) {

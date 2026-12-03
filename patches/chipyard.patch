@@ -1,0 +1,141 @@
+--- /dev/null
++++ b/generators/chipyard/src/main/scala/iobinders/RegisteredAXI4MemoryAddressTranslator.scala
+@@ -0,0 +1,138 @@
++package chipyard.iobinders
++
++import chisel3._
++import chisel3.util.Queue
++import org.chipsalliance.cde.config.Parameters
++import org.chipsalliance.diplomacy.lazymodule.InModuleBody
++import freechips.rocketchip.amba.axi4.{AXI4Bundle, AXI4BundleAR, AXI4BundleAW, AXI4BundleParameters}
++import freechips.rocketchip.diplomacy.AddressSet
++import freechips.rocketchip.prci.{ClockSinkNode, ClockSinkParameters}
++import freechips.rocketchip.subsystem.{CanHaveMasterAXI4MemPort, ExtMem, HasTileLinkLocations, MBUS, MemoryBusKey}
++import testchipip.util.ClockedIO
++
++/**
++  * Subtracts a fixed base from AXI4 read/write addresses and registers the
++  * translated address channels before they reach the external interface.
++  *
++  * The two-entry queues add one cycle of AW/AR latency, contain no
++  * combinational input-to-output path, and can sustain one address per cycle.
++  * AXI4 W, B, and R channels are not modified.
++  */
++class RegisteredAXI4MemoryAddressTranslator(
++  inParams: AXI4BundleParameters,
++  outParams: AXI4BundleParameters,
++  addressOffset: BigInt,
++  addressQueueDepth: Int) extends Module {
++  require(addressOffset >= 0, "The AXI4 memory address offset must be non-negative")
++  require(addressQueueDepth >= 2, "At least two address queue entries are required to avoid steady-state bubbles")
++  require(inParams.dataBits == outParams.dataBits, "AXI4 data widths must match")
++  require(inParams.idBits == outParams.idBits, "AXI4 ID widths must match")
++  require(inParams.echoFields == outParams.echoFields, "AXI4 echo fields must match")
++  require(inParams.requestFields == outParams.requestFields, "AXI4 request fields must match")
++  require(inParams.responseFields == outParams.responseFields, "AXI4 response fields must match")
++
++  val io = IO(new Bundle {
++    val in = Flipped(new AXI4Bundle(inParams))
++    val out = new AXI4Bundle(outParams)
++  })
++
++  private val externalAddressLimit = BigInt(1) << outParams.addrBits
++  private val offset = addressOffset.U(inParams.addrBits.W)
++  private val upperAddressExclusive = (addressOffset + externalAddressLimit).U(inParams.addrBits.W)
++
++  val awQueue = Module(new Queue(
++    new AXI4BundleAW(outParams), addressQueueDepth, pipe = false, flow = false))
++  awQueue.io.enq.valid := io.in.aw.valid
++  io.in.aw.ready := awQueue.io.enq.ready
++  awQueue.io.enq.bits := io.in.aw.bits
++  awQueue.io.enq.bits.addr := (io.in.aw.bits.addr - offset)(outParams.addrBits - 1, 0)
++  io.out.aw.valid := awQueue.io.deq.valid
++  io.out.aw.bits := awQueue.io.deq.bits
++  awQueue.io.deq.ready := io.out.aw.ready
++
++  val arQueue = Module(new Queue(
++    new AXI4BundleAR(outParams), addressQueueDepth, pipe = false, flow = false))
++  arQueue.io.enq.valid := io.in.ar.valid
++  io.in.ar.ready := arQueue.io.enq.ready
++  arQueue.io.enq.bits := io.in.ar.bits
++  arQueue.io.enq.bits.addr := (io.in.ar.bits.addr - offset)(outParams.addrBits - 1, 0)
++  io.out.ar.valid := arQueue.io.deq.valid
++  io.out.ar.bits := arQueue.io.deq.bits
++  arQueue.io.deq.ready := io.out.ar.ready
++
++  io.out.w <> io.in.w
++  io.in.b <> io.out.b
++  io.in.r <> io.out.r
++
++  when (io.in.aw.valid) {
++    assert(io.in.aw.bits.addr >= offset, "AXI4 write address is below the translated memory base")
++    assert(io.in.aw.bits.addr < upperAddressExclusive, "AXI4 write address exceeds the external address width")
++  }
++  when (io.in.ar.valid) {
++    assert(io.in.ar.bits.addr >= offset, "AXI4 read address is below the translated memory base")
++    assert(io.in.ar.bits.addr < upperAddressExclusive, "AXI4 read address exceeds the external address width")
++  }
++}
++
++/**
++  * Replaces the normal AXI4 memory punchthrough with a registered, zero-based
++  * external memory port. This binder intentionally supports one memory channel;
++  * the internal SoC address map is otherwise unchanged.
++  */
++class WithRegisteredAXI4MemAddressTranslation(
++  addressOffset: BigInt,
++  externalAddressBits: Int,
++  addressQueueDepth: Int = 2) extends OverrideLazyIOBinder({
++  (system: CanHaveMasterAXI4MemPort) => {
++    implicit val p: Parameters = GetSystemParameters(system)
++    val memoryParams = p(ExtMem).getOrElse(
++      throw new IllegalArgumentException("Registered AXI4 memory translation requires an external memory port"))
++    require(memoryParams.nMemoryChannels == 1,
++      "Registered AXI4 memory translation currently supports exactly one memory channel")
++    require(memoryParams.master.base == addressOffset,
++      s"AXI4 translation offset 0x${addressOffset.toString(16)} must equal the internal memory base " +
++        s"0x${memoryParams.master.base.toString(16)}")
++    require(memoryParams.master.size == (BigInt(1) << externalAddressBits),
++      s"A $externalAddressBits-bit zero-based port requires exactly ${BigInt(1) << externalAddressBits} bytes of memory")
++
++    val externalMemoryParams = memoryParams.copy(
++      master = memoryParams.master.copy(base = 0),
++      incohBase = None)
++    val clockSinkNode = ClockSinkNode(Seq(ClockSinkParameters()))
++    clockSinkNode := system.asInstanceOf[HasTileLinkLocations].locateTLBusWrapper(MBUS).fixedClockNode
++    def clockBundle = clockSinkNode.in.head._1
++
++    InModuleBody {
++      require(system.mem_axi4.size == 1, "Expected exactly one AXI4 memory port")
++      val ports: Seq[AXI4MemPort] = system.mem_axi4.zipWithIndex.map({ case (memoryPort, i) =>
++        val internalEdge = system.memAXI4Node.edges.in(i)
++        require(internalEdge.slave.slaves.size == 1, "Expected one AXI4 memory slave per channel")
++        val externalSlave = internalEdge.slave.copy(
++          slaves = internalEdge.slave.slaves.map(_.copy(
++            address = AddressSet.misaligned(0, memoryParams.master.size))))
++        val externalEdge = internalEdge.copy(slave = externalSlave)
++        require(externalEdge.bundle.addrBits == externalAddressBits,
++          s"Translated AXI4 edge exposes ${externalEdge.bundle.addrBits} address bits, expected $externalAddressBits")
++
++        val port = IO(new ClockedIO(new AXI4Bundle(externalEdge.bundle))).suggestName(s"axi4_mem_${i}")
++        val translator = withClockAndReset(clockBundle.clock, clockBundle.reset) {
++          Module(new RegisteredAXI4MemoryAddressTranslator(
++            internalEdge.bundle,
++            externalEdge.bundle,
++            addressOffset,
++            addressQueueDepth))
++        }
++        translator.io.in <> memoryPort
++        port.bits <> translator.io.out
++        port.clock := clockBundle.clock
++
++        AXI4MemPort(
++          () => port,
++          externalMemoryParams,
++          externalEdge,
++          p(MemoryBusKey).dtsFrequency.get.toInt)
++      }).toSeq
++      (ports, Nil)
++    }
++  }
++})

@@ -1,0 +1,30 @@
+diff --git a/src/main/scala/subsystem/Configs.scala b/src/main/scala/subsystem/Configs.scala
+index 6d2691923519a81911ad8eb55a0c4a975038dc60..49d4ad3c4499e19e4efc2ecec1520c9b46625e2f 100644
+--- a/src/main/scala/subsystem/Configs.scala
++++ b/src/main/scala/subsystem/Configs.scala
+@@ -49,7 +49,7 @@ class BaseSubsystemConfig extends Config ((site, here, up) => {
+     blockBytes = site(CacheBlockBytes),
+     dtsFrequency = Some(100000000)) // Default to 100 MHz pbus clock
+   case MemoryBusKey => MemoryBusParams(
+-    beatBytes = 8,
++    beatBytes = 32,
+     blockBytes = site(CacheBlockBytes))
+   case FrontBusKey => FrontBusParams(
+     beatBytes = 8,
+@@ -295,13 +295,14 @@ class WithDefaultMMIOPort extends Config((site, here, up) => {
+                       idBits = 4))
+ })
+ 
+-class WithCustomMMIOPort (base_addr: BigInt, base_size: BigInt, data_width: Int, id_bits: Int, maxXferBytes: Int) extends Config((site, here, up) => {
++class WithCustomMMIOPort (base_addr: BigInt, base_size: BigInt, data_width: Int, id_bits: Int, maxXferBytes: Int, executable: Boolean = true) extends Config((site, here, up) => {
+   case ExtBus => Some(MasterPortParams(
+                       base = base_addr,
+                       size = base_size,
+                       beatBytes = data_width/8,
+                       idBits = id_bits, 
+-                      maxXferBytes = maxXferBytes))
++                      maxXferBytes = maxXferBytes,
++                      executable = executable))
+ })
+ 
+ class WithNoMMIOPort extends Config((site, here, up) => {

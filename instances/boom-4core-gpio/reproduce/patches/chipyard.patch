@@ -1,0 +1,91 @@
+--- a/generators/chipyard/src/main/scala/DigitalTop.scala
++++ b/generators/chipyard/src/main/scala/DigitalTop.scala
+@@ -7,6 +7,8 @@
+ import freechips.rocketchip.trace._
+ import org.chipsalliance.cde.config.Parameters
+ import freechips.rocketchip.devices.tilelink._
++import org.chipsalliance.diplomacy.bundlebridge.BundleBridgeSource
++import org.chipsalliance.diplomacy.lazymodule.InModuleBody
+ 
+ // ------------------------------------
+ // BOOM and/or Rocket Top Level Systems
+@@ -37,6 +39,15 @@
+   with constellation.soc.CanHaveGlobalNoC // Support instantiating a global NoC interconnect
+   with rerocc.CanHaveReRoCCTiles // Support tiles that instantiate rerocc-attached accelerators
+ {
++  // Export hart 0's existing WFI state.  The IOBinder below converts this into
++  // the sticky boot-start indication in an explicit subsystem clock domain.
++  val rocketBootStartNode = BundleBridgeSource[Bool](() => Output(Bool()))
++  InModuleBody {
++    rocketBootStartNode.out.foreach { case (bootStart, _) =>
++      bootStart := tileWFISinkNode.in.head._1.head
++    }
++  }
++
+   override lazy val module = new DigitalTopModule(this)
+ }
+ 
+--- a/generators/chipyard/src/main/scala/iobinders/Ports.scala
++++ b/generators/chipyard/src/main/scala/iobinders/Ports.scala
+@@ -85,6 +85,9 @@
+ case class SuccessPort     (val getIO: () => Bool)
+     extends Port[Bool]
+ 
++case class BootStartPort   (val getIO: () => Bool)
++    extends Port[Bool]
++
+ case class TracePort       (val getIO: () => TraceOutputTop, val cosimCfg: SpikeCosimConfig)
+     extends Port[TraceOutputTop]
+ 
+@@ -114,4 +117,3 @@
+ 
+ case class OffchipSelPort  (val getIO: () => UInt)
+     extends Port[UInt]
+-
+--- a/generators/chipyard/src/main/scala/iobinders/IOBinders.scala
++++ b/generators/chipyard/src/main/scala/iobinders/IOBinders.scala
+@@ -38,7 +38,7 @@
+ import testchipip.cosim.{CanHaveTraceIO, TraceOutputTop, SpikeCosimConfig}
+ import testchipip.tsi.{CanHavePeripheryUARTTSI, UARTTSIIO}
+ import icenet.{CanHavePeripheryIceNIC, SimNetwork, NicLoopback, NICKey, NICIOvonly}
+-import chipyard.{CanHaveMasterTLMemPort, ChipyardSystem, ChipyardSystemModule}
++import chipyard.{CanHaveMasterTLMemPort, ChipyardSystem, ChipyardSystemModule, DigitalTop}
+ import chipyard.example.{CanHavePeripheryGCD}
+ 
+ import scala.reflect.{ClassTag}
+@@ -476,6 +476,35 @@
+     val success: Bool = IO(Output(Bool())).suggestName("success")
+     success := system.success
+     (Seq(SuccessPort(() => success)), Nil)
++  }
++})
++
++// The boot ROM waits in WFI until the host asserts MSIP.  Latch a clean output
++// low through reset and the initial WFI, then high when hart 0 leaves WFI.
++class WithRocketBootStartPunchthrough extends OverrideLazyIOBinder({
++  (system: DigitalTop) => {
++    implicit val p: Parameters = GetSystemParameters(system)
++    val wfiSink = system.rocketBootStartNode.makeSink()
++    val clockSinkNode = ClockSinkNode(Seq(ClockSinkParameters()))
++    clockSinkNode := system.locateTLBusWrapper(SBUS).fixedClockNode
++    def clockBundle = clockSinkNode.in.head._1
++
++    InModuleBody {
++      val bootStart = IO(Output(Bool())).suggestName("rocket_boot_start")
++      withClockAndReset(clockBundle.clock, clockBundle.reset) {
++        val sawInitialWFI = RegInit(false.B)
++        val bootStarted = RegInit(false.B)
++
++        when (wfiSink.bundle) {
++          sawInitialWFI := true.B
++        }
++        when (sawInitialWFI && !wfiSink.bundle) {
++          bootStarted := true.B
++        }
++        bootStart := bootStarted
++      }
++      (Seq(BootStartPort(() => bootStart)), Nil)
++    }
+   }
+ })
+ 

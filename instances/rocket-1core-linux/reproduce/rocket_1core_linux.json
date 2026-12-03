@@ -1,0 +1,30 @@
+{
+  "src_dir": "generated-src/chipyard.harness.TestHarness.Rocket1CoreLinuxConfig",
+  "ip_name": "Rocket1Core",
+  "ip_version": "1.0",
+  "output": "build/rocket-1core-linux",
+  "clock": {
+    "freq_hz": 100000000
+  },
+  "axi4_mem": {
+    "base": "0x0",
+    "range": "0x200000000"
+  },
+  "axi4_fbus": {
+    "base": "0x0",
+    "range": "0x2000000000"
+  },
+  "axi4_mmio": {
+    "base": "0x0",
+    "range": "0x4000000000"
+  },
+  "axi": {
+    "num_read_outstanding": 32,
+    "num_write_outstanding": 32
+  },
+  "packaging": {
+    "vendor": "user.org",
+    "library": "user",
+    "vivado_version": "2023.2"
+  }
+}
